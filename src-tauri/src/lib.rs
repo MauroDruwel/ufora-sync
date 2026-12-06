@@ -39,10 +39,23 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "main" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    auth::LOGIN_WINDOW_LABEL | auth::SILENT_REFRESH_LABEL => {
+                        api.prevent_close();
+                        if let Some(webview_window) =
+                            window.app_handle().get_webview_window(window.label())
+                        {
+                            auth::park_window(&webview_window);
+                        } else {
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
                 }
             }
         })

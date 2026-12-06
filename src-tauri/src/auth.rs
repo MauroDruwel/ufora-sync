@@ -16,6 +16,11 @@ pub const UFORA_SSO_LOGIN_URL: &str =
 pub const LOGIN_WINDOW_LABEL: &str = "ufora-login";
 pub const SILENT_REFRESH_LABEL: &str = "ufora-silent-refresh";
 
+const ABOUT_BLANK_URL: &str = "about:blank";
+const UFORA_HOST: &str = "ufora.ugent.be";
+const UFORA_XSRF_URL: &str = "https://ufora.ugent.be/d2l/lp/auth/xsrf-tokens";
+const UFORA_TOKEN_URL: &str = "https://ufora.ugent.be/d2l/lp/auth/oauth2/token";
+const HTTP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 const SESSION_FILENAME: &str = "session.json";
 const MIN_CAPTURE_LIFETIME_SECONDS: f64 = 10.0 * 60.0;
 const SILENT_REFRESH_TIMEOUT_SECONDS: u64 = 25;
@@ -425,13 +430,295 @@ fn save_session_cookies(window: &tauri::WebviewWindow) -> Result<usize, String> 
     Ok(count)
 }
 
-fn load_session_cookies() -> Vec<Cookie<'static>> {
+fn cookie_applies_to_host(cookie_domain: &str, host: &str) -> bool {
+    let normalized_host = host.to_ascii_lowercase();
+    let trimmed = cookie_domain.trim().to_ascii_lowercase();
+    let dom = trimmed.trim_start_matches('.');
+    if dom.is_empty() {
+        return false;
+    }
+    dom == normalized_host
+        || (trimmed.starts_with('.') && normalized_host.ends_with(&format!(".{dom}")))
+}
+
+fn load_saved_session() -> SavedSession {
     let Ok(contents) = fs::read_to_string(get_session_path()) else {
-        return Vec::new();
+        return SavedSession {
+            saved_at: 0,
+            cookies: Vec::new(),
+        };
     };
-    let Ok(session) = serde_json::from_str::<SavedSession>(&contents) else {
-        return Vec::new();
+    serde_json::from_str::<SavedSession>(&contents).unwrap_or(SavedSession {
+        saved_at: 0,
+        cookies: Vec::new(),
+    })
+}
+
+fn write_saved_session(session: &SavedSession) -> Result<(), String> {
+    let contents = serde_json::to_vec_pretty(session)
+        .map_err(|e| format!("Failed to serialize browser session: {e}"))?;
+    write_private_file(&get_session_path(), &contents)
+}
+
+fn build_cookie_header_for_host(cookies: &[SavedCookie], host: &str, now: f64) -> Option<String> {
+    let pairs: Vec<String> = cookies
+        .iter()
+        .filter(|cookie| {
+            cookie_applies_to_host(&cookie.domain, host)
+                && !(cookie.expires > 0.0 && cookie.expires <= now)
+        })
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+fn parse_set_cookie_header(raw: &str, default_domain: &str, now: f64) -> Option<SavedCookie> {
+    let mut parts = raw.split(';');
+    let name_value = parts.next()?.trim();
+    let (name, value) = name_value.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut domain = default_domain.to_ascii_lowercase();
+    let mut path = default_cookie_path();
+    let mut expires = session_cookie_expiry();
+    let mut has_max_age = false;
+    let mut http_only = false;
+    let mut secure = false;
+    let mut same_site = None;
+
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = attr.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim();
+            match key.as_str() {
+                "domain" if !val.is_empty() => domain = val.to_ascii_lowercase(),
+                "path" if !val.is_empty() => path = val.to_string(),
+                "max-age" => {
+                    if let Ok(seconds) = val.parse::<i64>() {
+                        has_max_age = true;
+                        expires = if seconds <= 0 {
+                            1.0
+                        } else {
+                            now + seconds as f64
+                        };
+                    }
+                }
+                "expires" if !has_max_age => {
+                    let normalized = val.replace("GMT", "+0000").replace("UTC", "+0000");
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(&normalized) {
+                        let ts = dt.timestamp() as f64;
+                        expires = if ts <= 0.0 { 1.0 } else { ts };
+                    }
+                }
+                "samesite" => {
+                    same_site = if val.eq_ignore_ascii_case("strict") {
+                        Some("Strict".to_string())
+                    } else if val.eq_ignore_ascii_case("lax") {
+                        Some("Lax".to_string())
+                    } else if val.eq_ignore_ascii_case("none") {
+                        Some("None".to_string())
+                    } else {
+                        None
+                    };
+                }
+                _ => {}
+            }
+        } else if attr.eq_ignore_ascii_case("httponly") {
+            http_only = true;
+        } else if attr.eq_ignore_ascii_case("secure") {
+            secure = true;
+        }
+    }
+
+    if !is_auth_cookie_domain(&domain) {
+        return None;
+    }
+
+    Some(SavedCookie {
+        name: name.to_string(),
+        value: value.trim().to_string(),
+        domain,
+        path,
+        expires,
+        http_only,
+        secure,
+        same_site,
+    })
+}
+
+fn merge_cookies_into_session(
+    cookies: &mut Vec<SavedCookie>,
+    updates: &[SavedCookie],
+    now: f64,
+) -> bool {
+    let mut changed = false;
+    for update in updates {
+        let update_domain = update.domain.trim_start_matches('.').to_ascii_lowercase();
+        let expired = update.expires > 0.0 && update.expires <= now;
+        let existing_idx = cookies.iter().position(|c| {
+            c.name == update.name
+                && c.path == update.path
+                && c.domain
+                    .trim_start_matches('.')
+                    .eq_ignore_ascii_case(&update_domain)
+        });
+
+        match (existing_idx, expired) {
+            (Some(idx), true) => {
+                cookies.remove(idx);
+                changed = true;
+            }
+            (None, true) => {}
+            (Some(idx), false) => {
+                cookies[idx] = update.clone();
+                changed = true;
+            }
+            (None, false) => {
+                cookies.push(update.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn collect_set_cookies(headers: &reqwest::header::HeaderMap, now: f64) -> Vec<SavedCookie> {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .filter_map(|raw| parse_set_cookie_header(raw, UFORA_HOST, now))
+        .collect()
+}
+
+/// Attempt a direct HTTP token renewal using persisted Brightspace session cookies.
+///
+/// Routine hourly token refreshes only need Brightspace's `d2lSessionVal` / `d2lSecureSessionVal`
+/// cookies to call `/d2l/lp/auth/xsrf-tokens` and `/d2l/lp/auth/oauth2/token`, avoiding any
+/// WebView or native `NSWindow` allocation unless the Brightspace session itself has expired.
+async fn try_http_token_refresh(min_remaining_seconds: f64) -> bool {
+    let now = chrono::Utc::now().timestamp() as f64;
+    let mut session = load_saved_session();
+    let Some(initial_cookie_header) =
+        build_cookie_header_for_host(&session.cookies, UFORA_HOST, now)
+    else {
+        return false;
     };
+
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(HTTP_USER_AGENT)
+        .build()
+    else {
+        return false;
+    };
+
+    let Ok(xsrf_resp) = client
+        .get(UFORA_XSRF_URL)
+        .header(reqwest::header::COOKIE, &initial_cookie_header)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+    else {
+        return false;
+    };
+
+    if !xsrf_resp.status().is_success() {
+        return false;
+    }
+
+    let mut cookie_updates = collect_set_cookies(xsrf_resp.headers(), now);
+    let Ok(xsrf_json) = xsrf_resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    let Some(xsrf_token) = xsrf_json
+        .get("referrerToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+
+    let mut working_cookies = session.cookies.clone();
+    merge_cookies_into_session(&mut working_cookies, &cookie_updates, now);
+    let Some(token_cookie_header) = build_cookie_header_for_host(&working_cookies, UFORA_HOST, now)
+    else {
+        return false;
+    };
+
+    let Ok(token_resp) = client
+        .post(UFORA_TOKEN_URL)
+        .header(reqwest::header::COOKIE, token_cookie_header)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .header("X-Csrf-Token", xsrf_token)
+        .body("scope=*:*:*")
+        .send()
+        .await
+    else {
+        return false;
+    };
+
+    if !token_resp.status().is_success() {
+        return false;
+    }
+
+    cookie_updates.extend(collect_set_cookies(token_resp.headers(), now));
+    let Ok(token_json) = token_resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    let Some(access_token) = token_json.get("access_token").and_then(|v| v.as_str()) else {
+        return false;
+    };
+
+    let required_lifetime = min_remaining_seconds.max(MIN_CAPTURE_LIFETIME_SECONDS);
+    if !token_has_minimum_lifetime(access_token, required_lifetime) {
+        return false;
+    }
+
+    if !ACCEPT_AUTH_RESULTS.load(Ordering::SeqCst) || save_token_str(access_token).is_err() {
+        return false;
+    }
+
+    if !cookie_updates.is_empty()
+        && merge_cookies_into_session(&mut session.cookies, &cookie_updates, now)
+    {
+        session.saved_at = now as i64;
+        let _ = write_saved_session(&session);
+    }
+
+    true
+}
+
+pub fn park_window(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    if let Ok(blank_url) = ABOUT_BLANK_URL.parse() {
+        let _ = window.navigate(blank_url);
+    }
+}
+
+fn park_window_by_label(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        park_window(&window);
+    }
+}
+
+fn load_session_cookies() -> Vec<Cookie<'static>> {
+    let session = load_saved_session();
     let now = chrono::Utc::now().timestamp() as f64;
     session
         .cookies
@@ -447,7 +734,7 @@ fn restore_session_cookies(window: &tauri::WebviewWindow) -> usize {
         .count()
 }
 
-fn persist_session_and_close(app: AppHandle, label: &'static str) {
+fn persist_session_and_park(app: AppHandle, label: &'static str) {
     // Cookie reads can deadlock on WebView2 when called synchronously from a navigation
     // callback. Dispatching them from a worker also lets the navigation handler return first.
     std::thread::spawn(move || {
@@ -455,7 +742,7 @@ fn persist_session_and_close(app: AppHandle, label: &'static str) {
             if ACCEPT_AUTH_RESULTS.load(Ordering::SeqCst) {
                 let _ = save_session_cookies(&window);
             }
-            let _ = window.close();
+            park_window(&window);
         }
     });
 }
@@ -559,12 +846,8 @@ pub async fn logout_and_clear(app: &AppHandle) -> Result<(), String> {
     let _refresh_guard = REFRESH_LOCK.lock().await;
     ACCEPT_AUTH_RESULTS.store(false, Ordering::SeqCst);
 
-    if let Some(window) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
-        let _ = window.close();
-    }
-    if let Some(window) = app.get_webview_window(SILENT_REFRESH_LABEL) {
-        let _ = window.close();
-    }
+    park_window_by_label(app, LOGIN_WINDOW_LABEL);
+    park_window_by_label(app, SILENT_REFRESH_LABEL);
 
     let cookie_result = clear_auth_cookies(app).await;
     let file_result = logout();
@@ -591,17 +874,17 @@ fn handle_auth_navigation(app: &AppHandle, label: &'static str, url: &tauri::Url
         TOKEN_CAPTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst);
         let _ = app.emit("auth-status-changed", true);
         let _ = crate::tray::update_tray_menu(app);
-        persist_session_and_close(app.clone(), label);
+        persist_session_and_park(app.clone(), label);
     }
 
     false
 }
 
-/// Renew the Brightspace access token in an app-owned hidden WebView.
+/// Renew the Brightspace access token cleanly without leaking macOS `TaoWindow` instances.
 ///
-/// Session cookies captured during interactive login are restored before following the same
-/// UGent/Entra SSO route as a normal sign-in. This keeps refresh fully native and removes the
-/// former runtime dependency on the Python `ufora` CLI and Playwright.
+/// Routine renewals first attempt a direct HTTP refresh via `reqwest` using saved `ufora.ugent.be`
+/// cookies (zero WebView overhead). If the Brightspace session itself has expired and requires
+/// UGent/Entra SSO, a single hidden WebView window is created once and reused across refreshes.
 async fn native_token_refresh(app: &AppHandle, min_remaining_seconds: f64, force: bool) -> bool {
     let _refresh_guard = REFRESH_LOCK.lock().await;
 
@@ -611,46 +894,57 @@ async fn native_token_refresh(app: &AppHandle, min_remaining_seconds: f64, force
     }
 
     // Background renewal never competes with an interactive sign-in. A user-requested refresh
-    // replaces any stale sign-in window so the operation is deterministic and remains hidden.
+    // hides any visible sign-in window so the operation is deterministic and remains hidden.
     if let Some(login_window) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
-        if !force {
-            return false;
+        if login_window.is_visible().unwrap_or(false) {
+            if !force {
+                return false;
+            }
+            park_window(&login_window);
         }
-        let _ = login_window.close();
     }
-    if let Some(stale_window) = app.get_webview_window(SILENT_REFRESH_LABEL) {
-        let _ = stale_window.close();
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
     ACCEPT_AUTH_RESULTS.store(true, Ordering::SeqCst);
     let capture_sequence = TOKEN_CAPTURE_SEQUENCE.load(Ordering::SeqCst);
 
-    let blank_url: tauri::Url = "about:blank".parse().expect("about:blank is a valid URL");
-    let handle_nav = app.clone();
-    let mut builder =
-        WebviewWindowBuilder::new(app, SILENT_REFRESH_LABEL, WebviewUrl::External(blank_url))
-            .title("Ufora Background Refresh")
-            .inner_size(400.0, 400.0)
-            .visible(false)
-            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
-    if force {
-        builder = builder.initialization_script(FORCE_TOKEN_REFRESH_SCRIPT);
+    if try_http_token_refresh(min_remaining_seconds).await {
+        TOKEN_CAPTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let _ = app.emit("auth-status-changed", true);
+        let _ = crate::tray::update_tray_menu(app);
+        return true;
     }
-    builder = builder
-        .initialization_script(AUTO_AUTH_AND_TOKEN_SCRIPT)
-        .on_navigation(move |url| handle_auth_navigation(&handle_nav, SILENT_REFRESH_LABEL, url));
 
-    let Ok(window) = builder.build() else {
-        return false;
+    let window = if let Some(existing) = app.get_webview_window(SILENT_REFRESH_LABEL) {
+        existing
+    } else {
+        let blank_url: tauri::Url = ABOUT_BLANK_URL.parse().expect("about:blank is a valid URL");
+        let handle_nav = app.clone();
+        let Ok(built) =
+            WebviewWindowBuilder::new(app, SILENT_REFRESH_LABEL, WebviewUrl::External(blank_url))
+                .title("Ufora Background Refresh")
+                .inner_size(400.0, 400.0)
+                .visible(false)
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+                .initialization_script(FORCE_TOKEN_REFRESH_SCRIPT)
+                .initialization_script(AUTO_AUTH_AND_TOKEN_SCRIPT)
+                .on_navigation(move |url| {
+                    handle_auth_navigation(&handle_nav, SILENT_REFRESH_LABEL, url)
+                })
+                .build()
+        else {
+            return false;
+        };
+        built
     };
+
     restore_session_cookies(&window);
 
     let Ok(login_url) = UFORA_HOME_URL.parse() else {
-        let _ = window.close();
+        park_window(&window);
         return false;
     };
     if window.navigate(login_url).is_err() {
-        let _ = window.close();
+        park_window(&window);
         return false;
     }
 
@@ -667,9 +961,7 @@ async fn native_token_refresh(app: &AppHandle, min_remaining_seconds: f64, force
         }
     }
 
-    if let Some(window) = app.get_webview_window(SILENT_REFRESH_LABEL) {
-        let _ = window.close();
-    }
+    park_window_by_label(app, SILENT_REFRESH_LABEL);
     false
 }
 
@@ -687,17 +979,24 @@ pub async fn refresh_session(app: &AppHandle) -> Result<(), String> {
 
 pub fn open_login_window(app: &AppHandle) -> Result<(), String> {
     ACCEPT_AUTH_RESULTS.store(true, Ordering::SeqCst);
-    if let Some(silent_window) = app.get_webview_window(SILENT_REFRESH_LABEL) {
-        let _ = silent_window.close();
-    }
+    park_window_by_label(app, SILENT_REFRESH_LABEL);
+
+    let login_url = UFORA_SSO_LOGIN_URL
+        .parse()
+        .map_err(|e| format!("Invalid Ufora login URL: {e}"))?;
+
     if let Some(win) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
+        if !win.is_visible().unwrap_or(false) {
+            restore_session_cookies(&win);
+            win.navigate(login_url).map_err(|e| e.to_string())?;
+        }
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
         return Ok(());
     }
 
-    let blank_url: tauri::Url = "about:blank".parse().map_err(|e| format!("{e}"))?;
+    let blank_url: tauri::Url = ABOUT_BLANK_URL.parse().map_err(|e| format!("{e}"))?;
     let handle_nav = app.clone();
 
     let builder =
@@ -711,9 +1010,6 @@ pub fn open_login_window(app: &AppHandle) -> Result<(), String> {
 
     let win = builder.build().map_err(|e| e.to_string())?;
     restore_session_cookies(&win);
-    let login_url = UFORA_SSO_LOGIN_URL
-        .parse()
-        .map_err(|e| format!("Invalid Ufora login URL: {e}"))?;
     win.navigate(login_url).map_err(|e| e.to_string())?;
     let _ = win.show();
     let _ = win.unminimize();
@@ -876,5 +1172,86 @@ mod tests {
         assert!(!token_path.exists());
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_cookie_host_matching_and_header_building() {
+        let now = 1_700_000_000.0;
+        assert!(cookie_applies_to_host("ufora.ugent.be", "ufora.ugent.be"));
+        assert!(cookie_applies_to_host(".ufora.ugent.be", "ufora.ugent.be"));
+        assert!(!cookie_applies_to_host("ugent.be", "ufora.ugent.be"));
+        assert!(!cookie_applies_to_host("welkom.ugent.be", "ufora.ugent.be"));
+
+        let cookies = vec![
+            SavedCookie {
+                name: "d2lSessionVal".to_string(),
+                value: "abc".to_string(),
+                domain: "ufora.ugent.be".to_string(),
+                path: "/".to_string(),
+                expires: -1.0,
+                http_only: true,
+                secure: true,
+                same_site: Some("None".to_string()),
+            },
+            SavedCookie {
+                name: "expired".to_string(),
+                value: "old".to_string(),
+                domain: "ufora.ugent.be".to_string(),
+                path: "/".to_string(),
+                expires: now - 10.0,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            SavedCookie {
+                name: "ESTSAUTHPERSISTENT".to_string(),
+                value: "entra".to_string(),
+                domain: "login.microsoftonline.com".to_string(),
+                path: "/".to_string(),
+                expires: now + 3600.0,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+        ];
+
+        let header = build_cookie_header_for_host(&cookies, "ufora.ugent.be", now).unwrap();
+        assert_eq!(header, "d2lSessionVal=abc");
+    }
+
+    #[test]
+    fn test_parse_and_merge_set_cookie_headers() {
+        let now = 1_700_000_000.0;
+        let parsed = parse_set_cookie_header(
+            "d2lSecureSessionVal=new_val; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=3600",
+            UFORA_HOST,
+            now,
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "d2lSecureSessionVal");
+        assert_eq!(parsed.value, "new_val");
+        assert_eq!(parsed.domain, "ufora.ugent.be");
+        assert!(parsed.http_only);
+        assert!(parsed.secure);
+        assert_eq!(parsed.same_site.as_deref(), Some("None"));
+        assert_eq!(parsed.expires, now + 3600.0);
+
+        let ignored =
+            parse_set_cookie_header("evil=1; Domain=evil.example.com; Path=/", UFORA_HOST, now);
+        assert!(ignored.is_none());
+
+        let mut store = vec![SavedCookie {
+            name: "d2lSecureSessionVal".to_string(),
+            value: "old_val".to_string(),
+            domain: "ufora.ugent.be".to_string(),
+            path: "/".to_string(),
+            expires: -1.0,
+            http_only: true,
+            secure: true,
+            same_site: Some("None".to_string()),
+        }];
+        assert!(merge_cookies_into_session(&mut store, &[parsed], now));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store[0].value, "new_val");
     }
 }
