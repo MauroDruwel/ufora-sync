@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.10] - 2026-12-06
+
+### Fixed
+- **Eliminated ~675 MB Background Token Refresh Memory Leak** ([#1](https://github.com/MauroDruwel/ufora-sync/issues/1)):
+  - Added a direct HTTP token renewal path (`try_http_token_refresh`) using saved `ufora.ugent.be` cookies against `/d2l/lp/auth/xsrf-tokens` and `/d2l/lp/auth/oauth2/token` (persisting rotated `Set-Cookie` updates back to `~/.d2l/session.json`), avoiding WebView or native `NSWindow` creation for routine hourly refreshes.
+  - Reused the hidden `ufora-silent-refresh` and `ufora-login` `WebviewWindow` instances (hiding and parking them at `about:blank` instead of repeatedly closing and recreating native `TaoWindow` instances), preventing macOS AppKit/SwiftUI `AttributeGraph` window chrome retention across long-running background sessions.
+
 ## [1.0.7] - 2026-10-30
 
 ### Fixed
